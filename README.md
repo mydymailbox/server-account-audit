@@ -32,6 +32,16 @@ $wc = New-Object Net.WebClient; $wc.Encoding = [Text.Encoding]::UTF8
 & ([scriptblock]::Create($wc.DownloadString('https://raw.githubusercontent.com/mydymailbox/server-account-audit/main/windows/Audit-WinAccount.ps1'))) -TargetAccount "Administrator" -Days 60 -ScanPaths @("D:\Apps", "C:\Scripts")
 ```
 
+### 變更後健康覆核模式（改完密碼或停用帳號後執行抓漏！）
+
+驗證密碼是否已更新、所有自動啟動服務（含 MSSQL / IIS）是否都在 Running，以及近期是否冒出新的 **Event ID `4625`** 登入失敗：
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$wc = New-Object Net.WebClient; $wc.Encoding = [Text.Encoding]::UTF8
+& ([scriptblock]::Create($wc.DownloadString('https://raw.githubusercontent.com/mydymailbox/server-account-audit/main/windows/Audit-WinAccount.ps1'))) -PostCheck -Offline
+```
+
 ### 純離線模式 / 不自動開瀏覽器
 
 - 純離線（不問 API Key）：加上 `-Offline`
