@@ -1213,31 +1213,60 @@ function Get-RuntimeAndShareDependencies {
         SmbSharesDirectToTarget   = @()
     }
 
-    # 1. 正在以目標帳號執行的非系統常駐程式 (抓 ERP / 轉檔 / 背景視窗)
+    # 1. 正在以目標帳號執行的非系統常駐程式 (抓 ERP / 轉檔 / 背景視窗；高速實作 < 1 秒)
     $ignoreProcs = @(
         "csrss.exe","dwm.exe","sihost.exe","taskhostw.exe","explorer.exe","ctfmon.exe",
         "conhost.exe","runtimebroker.exe","shellexperiencehost.exe","startmenuexperiencehost.exe",
         "searchui.exe","searchapp.exe","fontdrvhost.exe","textinputhost.exe","dllhost.exe",
         "svchost.exe","wmiprvse.exe","powershell.exe","pwsh.exe","cmd.exe","rdpclip.exe",
         "taskmgr.exe","mmc.exe","notepad.exe","msedge.exe","chrome.exe","iexplore.exe",
-        "applicationframehost.exe","smartscreen.exe","ctfmon.exe","winlogon.exe","lsass.exe"
+        "applicationframehost.exe","smartscreen.exe","winlogon.exe","lsass.exe",
+        "csrss","dwm","sihost","taskhostw","explorer","ctfmon","conhost","runtimebroker",
+        "shellexperiencehost","startmenuexperiencehost","searchui","searchapp","fontdrvhost",
+        "textinputhost","dllhost","svchost","wmiprvse","powershell","pwsh","cmd","rdpclip",
+        "taskmgr","mmc","notepad","msedge","chrome","iexplore","applicationframehost",
+        "smartscreen","winlogon","lsass","system","idle","registry","smss","services","wininit"
     )
     try {
-        $procs = Get-CimInstance Win32_Process -ErrorAction Stop
-        foreach ($p in $procs) {
-            if ($ignoreProcs -contains $p.Name.ToLower()) { continue }
+        $usedFastPath = $false
+        if (Test-IsAdmin) {
             try {
-                $owner = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
-                if ($owner -and $owner.ReturnValue -eq 0 -and ($owner.User -ieq $Target)) {
-                    $result.RunningNonSystemProcesses += [ordered]@{
-                        ProcessId   = $p.ProcessId
-                        Name        = $p.Name
-                        Owner       = "$($owner.Domain)\$($owner.User)"
-                        Path        = if ($p.ExecutablePath) { $p.ExecutablePath } else { "(無法讀取路徑)" }
-                        CommandLine = (Protect-SensitiveText $p.CommandLine)
+                $gProcs = Get-Process -IncludeUserName -ErrorAction Stop
+                $usedFastPath = $true
+                foreach ($gp in $gProcs) {
+                    if ($ignoreProcs -contains $gp.ProcessName.ToLower()) { continue }
+                    if (Test-AccountMatch -Candidate $gp.UserName -Target $Target) {
+                        $exePath = "(無法讀取路徑)"
+                        try { if ($gp.Path) { $exePath = $gp.Path } } catch {}
+                        $result.RunningNonSystemProcesses += [ordered]@{
+                            ProcessId   = $gp.Id
+                            Name        = "$($gp.ProcessName).exe"
+                            Owner       = $gp.UserName
+                            Path        = $exePath
+                            CommandLine = if ($gp.MainWindowTitle) { "視窗標題: $($gp.MainWindowTitle)" } else { "(背景常駐執行中)" }
+                        }
                     }
                 }
             } catch {}
+        }
+        if (-not $usedFastPath) {
+            # 僅針對互動工作階段 (SessionId > 0) 查詢，避免掃描上百個系統服務導致延遲
+            $procs = Get-CimInstance Win32_Process -Filter "SessionId > 0" -ErrorAction Stop
+            foreach ($p in $procs) {
+                if ($ignoreProcs -contains $p.Name.ToLower()) { continue }
+                try {
+                    $owner = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
+                    if ($owner -and $owner.ReturnValue -eq 0 -and ($owner.User -ieq $Target)) {
+                        $result.RunningNonSystemProcesses += [ordered]@{
+                            ProcessId   = $p.ProcessId
+                            Name        = $p.Name
+                            Owner       = "$($owner.Domain)\$($owner.User)"
+                            Path        = if ($p.ExecutablePath) { $p.ExecutablePath } else { "(無法讀取路徑)" }
+                            CommandLine = (Protect-SensitiveText $p.CommandLine)
+                        }
+                    }
+                } catch {}
+            }
         }
     } catch {
         Write-Warn "盤點執行中處理程序失敗: $($_.Exception.Message)"
