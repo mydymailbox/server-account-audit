@@ -19,11 +19,12 @@
     純離線模式：不詢問也不呼叫 Gemini API，僅產出本機脫敏 JSON 與基礎 HTML 報告
 .PARAMETER OutputDir
     報告輸出目錄 (預設: 當前目錄，若無權限則改至桌面或暫存資料夾)
+.PARAMETER NoOpen
+    不要在盤點完成後自動以瀏覽器開啟 HTML 報告 (批次自動化執行時可用)
 .EXAMPLE
-    # 從 GitHub Private Repo 一行直接執行 (隱藏輸入 GitHub 唯讀 Token 與 Gemini API Key)
+    # 從 GitHub 一行直接執行 (互動式安全輸入 Gemini API Key，完成後自動開啟報告)
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $t = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR((Read-Host "GitHub Token" -AsSecureString)))
-    $wc = New-Object Net.WebClient; $wc.Encoding = [Text.Encoding]::UTF8; $wc.Headers.Add("Authorization", "Bearer $t")
+    $wc = New-Object Net.WebClient; $wc.Encoding = [Text.Encoding]::UTF8
     & ([scriptblock]::Create($wc.DownloadString('https://raw.githubusercontent.com/mydymailbox/server-account-audit/main/windows/Audit-WinAccount.ps1')))
 .EXAMPLE
     # 搭配環境變數執行，檢查特定帳號並回溯 60 天登入紀錄
@@ -42,7 +43,8 @@ param(
     [string]$GeminiModel = "gemini-2.5-flash",
     [string[]]$ScanPaths = @(),
     [switch]$Offline,
-    [string]$OutputDir = ""
+    [string]$OutputDir = "",
+    [switch]$NoOpen
 )
 
 # 強制啟用 TLS 1.2 (避免 Windows Server 2012 R2 / 2016 連 GitHub 或 Gemini API 失敗)
@@ -1589,5 +1591,14 @@ Write-Ok "盤點完成！報告已產生（純唯讀作業，未修改任何系�
 Write-Host "  HTML 視覺化報告 : $htmlFile" -ForegroundColor Green
 Write-Host "  脫敏 JSON 佐證  : $jsonFile" -ForegroundColor Green
 Write-Host ""
+
+if (-not $NoOpen -and [Environment]::UserInteractive) {
+    try {
+        Write-Step "正在自動開啟 HTML 報告..."
+        Start-Process -FilePath $htmlFile -ErrorAction Stop
+    } catch {
+        Write-Warn "無法自動開啟瀏覽器（可能是無桌面環境或未設定預設瀏覽器），請手動開啟：$htmlFile"
+    }
+}
 
 #endregion
