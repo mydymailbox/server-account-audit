@@ -1,0 +1,12 @@
+# 禁止將任何掃描報告、機密設定或 API Key 推上 GitHub (ISO 27001 合規防呆)
+*.json
+*.html
+*.csv
+*.log
+*.env
+.env.*
+*report*
+*Report*
+AuditReport_*
+api_key*
+secrets*
