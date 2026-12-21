@@ -14,7 +14,7 @@
 
 請在目標 Windows Server **以系統管理員身分開啟 PowerShell**，整段複製貼上：
 
-### 標準模式（盤點 + Gemini AI 分析 + 自動開啟 HTML 報告）
+### 標準模式（全程免互動，直接盤點並自動開啟 HTML 報告）
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -22,7 +22,8 @@ $wc = New-Object Net.WebClient; $wc.Encoding = [Text.Encoding]::UTF8
 & ([scriptblock]::Create($wc.DownloadString('https://raw.githubusercontent.com/mydymailbox/server-account-audit/main/windows/Audit-WinAccount.ps1')))
 ```
 
-> 掃描完成後會提示以**隱藏輸入**（不留指令歷史紀錄）貼上 Gemini API Key；若直接按 Enter 則跳過 AI，直接產出並開啟純本機盤點報告。
+> **如何選用啟用 Gemini AI 補充判讀？**
+> 執行前先設定環境變數 `$env:GEMINI_API_KEY = "你的Key"`，或在指令尾端加上 `-UseAI` 即可。預設不彈出輸入視窗，避免在 PowerShell ISE 按「取消」意外中斷執行。
 
 ### 進階參數範例（指定帳號 / 回溯 60 天 / 自訂掃描目錄）
 

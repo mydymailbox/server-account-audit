@@ -15,8 +15,10 @@
     使用的 Gemini 模型名稱 (預設: gemini-2.5-flash)
 .PARAMETER ScanPaths
     額外要掃描設定檔/腳本的本機資料夾路徑陣列 (預設會自動掃描排程腳本目錄與 C:\inetpub\wwwroot)
+.PARAMETER UseAI
+    互動式要求輸入 Gemini API Key 以啟用進階 AI 判讀 (若已設定環境變數 $env:GEMINI_API_KEY 則會自動啟用，預設不彈出視窗避免中斷)
 .PARAMETER Offline
-    純離線模式：不詢問也不呼叫 Gemini API，僅產出本機脫敏 JSON 與基礎 HTML 報告
+    純離線模式：即使環境變數有設定 GEMINI_API_KEY 也不呼叫 AI，僅產出本機報告
 .PARAMETER OutputDir
     報告輸出目錄 (預設: 當前目錄，若無權限則改至桌面或暫存資料夾)
 .PARAMETER NoOpen
@@ -44,6 +46,7 @@ param(
     [string]$GeminiApiKey = "",
     [string]$GeminiModel = "gemini-2.5-flash",
     [string[]]$ScanPaths = @(),
+    [switch]$UseAI,
     [switch]$Offline,
     [string]$OutputDir = "",
     [switch]$NoOpen,
@@ -2617,18 +2620,23 @@ if ($postInfo) {
 }
 Write-Host "------------------------------------------------------------" -ForegroundColor White
 
-# 決定是否呼叫 Gemini API
+# 決定是否呼叫 Gemini API (預設不彈出 Read-Host 視窗，避免在 PowerShell ISE 按「取消」導致整個腳本中止)
 $aiResult = $null
 if (-not $Offline) {
     $effectiveKey = $GeminiApiKey
     if ([string]::IsNullOrWhiteSpace($effectiveKey) -and -not [string]::IsNullOrWhiteSpace($env:GEMINI_API_KEY)) {
         $effectiveKey = $env:GEMINI_API_KEY
     }
-    if ([string]::IsNullOrWhiteSpace($effectiveKey)) {
+    if ([string]::IsNullOrWhiteSpace($effectiveKey) -and $UseAI) {
         Write-Host ""
-        Write-Host "是否要立即呼叫 Gemini AI 產出中文風險評估與變更 SOP？" -ForegroundColor Yellow
-        $secKey = Read-Host "請貼上 Gemini API Key (輸入隱藏，直接按 Enter 則跳過 AI 產出純本機報告)" -AsSecureString
-        if ($secKey.Length -gt 0) {
+        Write-Host "已指定 -UseAI，請輸入 Gemini API Key（在 PowerShell ISE 中留空按「確定」可略過）：" -ForegroundColor Yellow
+        $secKey = $null
+        try {
+            $secKey = Read-Host "請貼上 Gemini API Key (輸入隱藏)" -AsSecureString
+        } catch {
+            $secKey = $null
+        }
+        if ($null -ne $secKey -and $secKey.Length -gt 0) {
             $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secKey)
             try { $effectiveKey = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
             finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
@@ -2638,7 +2646,7 @@ if (-not $Offline) {
     if (-not [string]::IsNullOrWhiteSpace($effectiveKey)) {
         $aiResult = Invoke-GeminiAnalysis -AuditData $auditReport -ApiKey $effectiveKey.Trim() -Model $GeminiModel
     } else {
-        Write-Step "已略過 AI 分析，產出純本機盤點報告。"
+        Write-Step "未設定 Gemini API Key，直接產出完整本機規則判別報告（如需加做 AI 補充判讀，可先設 `$env:GEMINI_API_KEY 或加 -UseAI）。"
     }
 }
 
