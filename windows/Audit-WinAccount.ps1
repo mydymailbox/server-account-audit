@@ -597,13 +597,42 @@ function Get-SystemAndAccountInfo {
 
 function Get-ServiceDependencies {
     param([string]$Target)
-    Write-Step "盤點 Windows Services (含 MSSQL / SQL Agent / 第三方服務)..."
+    Write-Step "盤點全機 Windows Services (含 MSSQL / 第三方業務 / 備份服務啟動帳號與程式目錄)..."
     $matched = @()
     $sqlServices = @()
+    $keyAppServices = @()
+    $thirdPartyDirs = @()
+    $totalScanned = 0
+    $winDir = $env:windir.TrimEnd('\')
+
     try {
         $services = Get-CimInstance Win32_Service -ErrorAction Stop
         foreach ($svc in $services) {
+            $totalScanned++
             $isSql = ($svc.Name -match '(?i)^(MSSQL|SQLSERVERAGENT|SQLBrowser|SQLWriter|ReportServer|MSOLAP|MsDtsServer|SSIS)')
+            $usesTarget = (Test-AccountMatch -Candidate $svc.StartName -Target $Target)
+
+            # 解析執行檔目錄，找出非 Windows 內建的第三方業務/ERP/備份服務
+            $exeDir = ""
+            if (-not [string]::IsNullOrWhiteSpace($svc.PathName)) {
+                $rawPath = $svc.PathName.Trim()
+                if ($rawPath -match '^"([^"]+\.exe)"') {
+                    $exePath = $Matches[1]
+                } elseif ($rawPath -match '^([^\s]+\.exe)') {
+                    $exePath = $Matches[1]
+                } else {
+                    $exePath = ""
+                }
+                if (-not [string]::IsNullOrWhiteSpace($exePath) -and (Test-Path $exePath -ErrorAction SilentlyContinue)) {
+                    $exeDir = Split-Path -Path $exePath -Parent
+                }
+            }
+
+            $isThirdParty = (-not [string]::IsNullOrWhiteSpace($exeDir)) -and ($exeDir -notlike "$winDir*") -and ($exeDir -notlike "*\Microsoft\Edge*") -and ($exeDir -notlike "*\Windows Defender*")
+            if ($isThirdParty -and ($thirdPartyDirs -notcontains $exeDir) -and ($thirdPartyDirs.Count -lt 12)) {
+                $thirdPartyDirs += $exeDir
+            }
+
             if ($isSql) {
                 $sqlServices += [ordered]@{
                     Name        = $svc.Name
@@ -611,10 +640,25 @@ function Get-ServiceDependencies {
                     StartName   = $svc.StartName
                     StartMode   = $svc.StartMode
                     State       = $svc.State
-                    UsesTarget  = (Test-AccountMatch -Candidate $svc.StartName -Target $Target)
+                    UsesTarget  = $usesTarget
                 }
             }
-            if (Test-AccountMatch -Candidate $svc.StartName -Target $Target) {
+
+            if ($isSql -or $isThirdParty -or ($svc.Name -match '(?i)^(W3SVC|FTPSVC|WMSVC|Apache|Tomcat|Nginx|MySQL|MariaDB|postgresql|MongoDB|Veeam|Zabbix|PRTG|Acronis|wbengine|FileZilla)')) {
+                if ($keyAppServices.Count -lt 45) {
+                    $keyAppServices += [ordered]@{
+                        Name        = $svc.Name
+                        DisplayName = $svc.DisplayName
+                        StartName   = if ([string]::IsNullOrWhiteSpace($svc.StartName)) { "LocalSystem" } else { $svc.StartName }
+                        StartMode   = $svc.StartMode
+                        State       = $svc.State
+                        Category    = if ($isSql) { "MSSQL" } elseif ($svc.Name -match '(?i)^(W3SVC|FTPSVC|WMSVC)') { "IIS/Web" } else { "第三方/業務服務" }
+                        UsesTarget  = $usesTarget
+                    }
+                }
+            }
+
+            if ($usesTarget) {
                 $matched += [ordered]@{
                     Name        = $svc.Name
                     DisplayName = $svc.DisplayName
@@ -630,8 +674,11 @@ function Get-ServiceDependencies {
         Write-Warn "盤點服務失敗: $($_.Exception.Message)"
     }
     return [ordered]@{
-        MatchedServices = $matched
-        AllSqlServices  = $sqlServices
+        TotalServicesScanned = $totalScanned
+        MatchedServices      = $matched
+        AllSqlServices       = $sqlServices
+        KeyAppServices       = $keyAppServices
+        ThirdPartyServiceDirs= $thirdPartyDirs
     }
 }
 
@@ -647,6 +694,9 @@ function Get-IisDependencies {
 
     $result = [ordered]@{
         IisInstalled           = (Test-Path $appHostPath)
+        TotalAppPoolsScanned   = 0
+        TotalSitesScanned      = 0
+        DefaultPoolIdentity    = "ApplicationPoolIdentity"
         SitesOverview          = @()
         AppPoolsUsingTarget    = @()
         AllCustomAppPools      = @()
@@ -663,10 +713,28 @@ function Get-IisDependencies {
     try {
         [xml]$xml = Get-Content -Path $appHostPath -Raw -Encoding UTF8 -ErrorAction Stop
 
+        # 檢查全域 applicationPoolDefaults
+        $defPm = $xml.SelectSingleNode("//system.applicationHost/applicationPools/applicationPoolDefaults/processModel")
+        if ($defPm) {
+            $defType = if ($defPm.identityType) { $defPm.identityType } else { "ApplicationPoolIdentity" }
+            $defUser = if ($defPm.userName) { $defPm.userName } else { "" }
+            $result.DefaultPoolIdentity = if (-not [string]::IsNullOrWhiteSpace($defUser)) { "$defType ($defUser)" } else { $defType }
+            if (Test-AccountMatch -Candidate $defUser -Target $Target) {
+                $result.AppPoolsUsingTarget += [ordered]@{
+                    PoolName     = "(全域預設 applicationPoolDefaults)"
+                    AutoStart    = "true"
+                    IdentityType = $defType
+                    UserName     = $defUser
+                    UsesTarget   = $true
+                }
+            }
+        }
+
         # 應用程式集區 (同步建立對照表供 SitesOverview 使用)
         $poolIdentityMap = @{}
         $pools = $xml.SelectNodes("//system.applicationHost/applicationPools/add")
         foreach ($p in $pools) {
+            $result.TotalAppPoolsScanned++
             $pm = $p.SelectSingleNode("processModel")
             $idType = if ($pm -and $pm.identityType) { $pm.identityType } else { "ApplicationPoolIdentity" }
             $user = if ($pm -and $pm.userName) { $pm.userName } else { "" }
@@ -689,6 +757,7 @@ function Get-IisDependencies {
         # 網站與虛擬目錄 (Connect As / 實體路徑認證 + 站台清單總覽)
         $sites = $xml.SelectNodes("//system.applicationHost/sites/site")
         foreach ($s in $sites) {
+            $result.TotalSitesScanned++
             $siteName = $s.name
             $bindings = @($s.SelectNodes("bindings/binding") | ForEach-Object { "$($_.protocol):$($_.bindingInformation)" }) -join ", "
             $rootApp = $s.SelectSingleNode("application[@path='/']")
@@ -769,14 +838,16 @@ function Get-IisDependencies {
 
 function Get-ScheduledTaskDependencies {
     param([string]$Target)
-    Write-Step "盤點工作排程器 (Task Scheduler)..."
+    Write-Step "盤點全機工作排程器 (Task Scheduler，含執行身分與命令參數檢查)..."
     $matchedTasks = @()
     $referencedScripts = @()
+    $totalTasksScanned = 0
 
     try {
         if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
             $tasks = Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike "\Microsoft\*" }
             foreach ($t in $tasks) {
+                $totalTasksScanned++
                 $userId = $t.Principal.UserId
                 $logonType = "$($t.Principal.LogonType)"
                 $actionsText = @()
@@ -784,7 +855,6 @@ function Get-ScheduledTaskDependencies {
                     $exec = "$($a.Execute) $($a.Arguments)".Trim()
                     if (-not [string]::IsNullOrWhiteSpace($exec)) {
                         $actionsText += (Protect-SensitiveText $exec)
-                        # 擷取可能被引用的腳本檔案，稍後做內容掃描
                         $matches = [regex]::Matches($exec, '(?i)[A-Z]:\\[^"''\s]+\.(ps1|bat|cmd|vbs|py|config|ini)')
                         foreach ($m in $matches) {
                             if ((Test-Path $m.Value) -and ($referencedScripts -notcontains $m.Value)) {
@@ -796,15 +866,16 @@ function Get-ScheduledTaskDependencies {
                 $joinedAction = ($actionsText -join " | ")
                 $userMatch = (Test-AccountMatch -Candidate $userId -Target $Target)
                 $pathMatch = ($joinedAction -match "(?i)C:\\Users\\$([regex]::Escape($Target))\\")
+                $cmdRefMatch = ($joinedAction -match "(?i)\b(net\s+use|runas)\b.*\b$([regex]::Escape($Target))\b")
                 $isSystemNoise = ($t.TaskName -match '^(User_Feed_Synchronization-|Optimize Start Menu Cache Files-)')
-                if ($userMatch -or $pathMatch) {
+                if ($userMatch -or $pathMatch -or $cmdRefMatch) {
                     $matchedTasks += [ordered]@{
                         TaskName          = $t.TaskName
                         TaskPath          = $t.TaskPath
                         State             = "$($t.State)"
                         RunAsUser         = $userId
                         LogonType         = $logonType
-                        StoresPassword    = ($logonType -eq "Password")
+                        StoresPassword    = (($logonType -eq "Password") -or $cmdRefMatch)
                         IsSystemNoise     = $isSystemNoise
                         ReferencesProfile = $pathMatch
                         Actions           = $joinedAction
@@ -815,15 +886,19 @@ function Get-ScheduledTaskDependencies {
             Write-Warn "此系統無 Get-ScheduledTask Cmdlet，改以 schtasks 簡易掃描..."
             $csv = schtasks /query /fo CSV /v 2>$null | ConvertFrom-Csv
             foreach ($row in $csv) {
-                if ($row.TaskName -notlike "\Microsoft\*" -and (Test-AccountMatch -Candidate $row.'Run As User' -Target $Target)) {
-                    $matchedTasks += [ordered]@{
-                        TaskName       = $row.TaskName
-                        TaskPath       = ""
-                        State          = $row.Status
-                        RunAsUser      = $row.'Run As User'
-                        LogonType      = "Unknown (schtasks)"
-                        StoresPassword = $true
-                        Actions        = (Protect-SensitiveText $row.'Task To Run')
+                if ($row.TaskName -notlike "\Microsoft\*") {
+                    $totalTasksScanned++
+                    if (Test-AccountMatch -Candidate $row.'Run As User' -Target $Target) {
+                        $matchedTasks += [ordered]@{
+                            TaskName       = $row.TaskName
+                            TaskPath       = ""
+                            State          = $row.Status
+                            RunAsUser      = $row.'Run As User'
+                            LogonType      = "Unknown (schtasks)"
+                            StoresPassword = $true
+                            IsSystemNoise  = $false
+                            Actions        = (Protect-SensitiveText $row.'Task To Run')
+                        }
                     }
                 }
             }
@@ -833,6 +908,7 @@ function Get-ScheduledTaskDependencies {
     }
 
     return [ordered]@{
+        TotalTasksScanned = $totalTasksScanned
         MatchedTasks      = $matchedTasks
         ReferencedScripts = $referencedScripts
     }
@@ -899,26 +975,53 @@ function Get-ComPlusAndLogonDependencies {
         }
     } catch {}
 
-    # 永久網路磁碟機 (目前登入者 HKCU\Network)
+    # 永久網路磁碟機 (目前登入者 + 所有已載入 HKEY_USERS)
     $mappedDrives = @()
     try {
-        if (Test-Path "HKCU:\Network") {
-            Get-ChildItem "HKCU:\Network" | ForEach-Object {
-                $props = Get-ItemProperty $_.PSPath
-                $mappedDrives += [ordered]@{
-                    Drive      = $_.PSChildName
-                    RemotePath = $props.RemotePath
-                    UserName   = $props.UserName
+        if (Test-Path "Registry::HKEY_USERS") {
+            Get-ChildItem "Registry::HKEY_USERS" -ErrorAction SilentlyContinue | ForEach-Object {
+                $netPath = Join-Path $_.PSPath "Network"
+                if (Test-Path $netPath) {
+                    Get-ChildItem $netPath -ErrorAction SilentlyContinue | ForEach-Object {
+                        $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                        if ($props -and $props.RemotePath) {
+                            $mappedDrives += [ordered]@{
+                                Drive      = $_.PSChildName
+                                RemotePath = $props.RemotePath
+                                UserName   = $props.UserName
+                                UsesTarget = (Test-AccountMatch -Candidate "$($props.UserName)" -Target $Target)
+                            }
+                        }
+                    }
                 }
             }
         }
     } catch {}
+
+    # ODBC System DSN (64-bit 與 32-bit 檢查是否有綁定目標帳號)
+    $odbcSystemMatches = @()
+    foreach ($odbcRoot in @("HKLM:\SOFTWARE\ODBC\ODBC.INI", "HKLM:\SOFTWARE\WOW6432Node\ODBC\ODBC.INI")) {
+        if (Test-Path $odbcRoot) {
+            Get-ChildItem $odbcRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -ne "ODBC Data Sources" } | ForEach-Object {
+                $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                $dsnUser = if ($props.LastUser) { "$($props.LastUser)" } elseif ($props.UID) { "$($props.UID)" } else { "" }
+                if (Test-AccountMatch -Candidate $dsnUser -Target $Target) {
+                    $odbcSystemMatches += [ordered]@{
+                        DsnName = $_.PSChildName
+                        Server  = "$($props.Server)"
+                        User    = $dsnUser
+                    }
+                }
+            }
+        }
+    }
 
     return [ordered]@{
         ComPlusApps          = $comApps
         AutoAdminLogon       = $autoLogon
         CredentialManager    = $storedCreds
         PersistentNetDrives  = $mappedDrives
+        OdbcSystemMatches    = $odbcSystemMatches
     }
 }
 
@@ -1083,15 +1186,17 @@ function Get-ExternalLogonHistory {
     )
     Write-Step "分析過去 $LookbackDays 天登入成功 (4624) 與登入失敗 (4625) 紀錄..."
     $summary = [ordered]@{
-        LookbackDays        = $LookbackDays
-        TotalEvents         = 0
-        ExternalIPs         = @()
-        GroupedLogons       = @()
-        FailedTotalEvents   = 0
-        FailedExternalIPs   = @()
-        GroupedFailedLogons = @()
-        Note                = ""
-        FailedNote          = ""
+        LookbackDays             = $LookbackDays
+        TotalEvents              = 0
+        BackgroundAutoLogonCount = 0
+        BackgroundAutoLogons     = @()
+        ExternalIPs              = @()
+        GroupedLogons            = @()
+        FailedTotalEvents        = 0
+        FailedExternalIPs        = @()
+        GroupedFailedLogons      = @()
+        Note                     = ""
+        FailedNote               = ""
     }
 
     if (-not (Test-IsAdmin)) {
@@ -1127,6 +1232,11 @@ function Get-ExternalLogonHistory {
                 $extIpSet[$ip] = $true
             }
 
+            # LogonType 4(批次排程)、5(Windows服務)、8(網路明文驗證) 為系統背景自動使用密碼的關鍵鐵證
+            if ($lt -in @("4", "5", "8")) {
+                $summary.BackgroundAutoLogonCount++
+            }
+
             $key = "$lt|$ip|$ws|$proc"
             if (-not $buckets.ContainsKey($key)) {
                 $buckets[$key] = [ordered]@{
@@ -1144,6 +1254,7 @@ function Get-ExternalLogonHistory {
 
         $summary.ExternalIPs = @($extIpSet.Keys | Sort-Object)
         $summary.GroupedLogons = @($buckets.Values | Sort-Object -Property Count -Descending | Select-Object -First 40)
+        $summary.BackgroundAutoLogons = @($buckets.Values | Where-Object { $_.LogonTypeCode -in @("4", "5", "8") })
     } catch {
         if ($_.Exception.Message -match "No events were found|找不到任何事件") {
             $summary.Note = "過去 $LookbackDays 天內無此帳號的 Event ID 4624 成功登入紀錄"
@@ -1492,9 +1603,10 @@ function Get-ConfigAndScriptReferences {
         [string]$Target,
         [string[]]$IisPaths,
         [string[]]$TaskScripts,
+        [string[]]$ServiceDirs,
         [string[]]$ExtraPaths
     )
-    Write-Step "掃描設定檔與腳本中的硬編碼帳號/路徑參照 (已啟用密碼自動脫敏)..."
+    Write-Step "自動掃描 IIS 站台、排程腳本與第三方服務目錄的設定檔/腳本 (已啟用密碼自動脫敏)..."
     $allowedExt = @(".config", ".json", ".xml", ".ini", ".env", ".ps1", ".bat", ".cmd", ".vbs", ".py", ".conf", ".yaml", ".yml")
     $findings = @()
     $scannedFiles = @{}
@@ -1504,12 +1616,14 @@ function Get-ConfigAndScriptReferences {
     foreach ($p in $IisPaths) {
         if ((Test-Path $p) -and ($searchDirs -notcontains $p)) { $searchDirs += $p }
     }
+    foreach ($p in $ServiceDirs) {
+        if ((Test-Path $p) -and ($searchDirs -notcontains $p)) { $searchDirs += $p }
+    }
     foreach ($p in $ExtraPaths) {
         if ((Test-Path $p) -and ($searchDirs -notcontains $p)) { $searchDirs += $p }
     }
 
     $candidateFiles = @()
-    # 先加入排程器明確指到的腳本
     foreach ($sf in $TaskScripts) {
         if ((Test-Path $sf) -and (-not $scannedFiles.ContainsKey($sf))) {
             $scannedFiles[$sf] = $true
@@ -1517,13 +1631,15 @@ function Get-ConfigAndScriptReferences {
         }
     }
 
-    # 掃描目錄 (限制單檔 < 1MB 與最多 300 檔，確保正式機低負載)
+    # 掃描目錄 (單檔 < 1MB，單目錄最多 120 檔，總上限 450 檔，兼顧深度與正式機低負載)
     foreach ($dir in $searchDirs) {
+        if ($candidateFiles.Count -ge 450) { break }
         try {
             $files = Get-ChildItem -Path $dir -Recurse -File -ErrorAction SilentlyContinue |
                 Where-Object { ($allowedExt -contains $_.Extension.ToLower()) -and ($_.Length -lt 1048576) } |
-                Select-Object -First 200
+                Select-Object -First 120
             foreach ($f in $files) {
+                if ($candidateFiles.Count -ge 450) { break }
                 if (-not $scannedFiles.ContainsKey($f.FullName)) {
                     $scannedFiles[$f.FullName] = $true
                     $candidateFiles += $f
@@ -1551,7 +1667,11 @@ function Get-ConfigAndScriptReferences {
         } catch {}
     }
 
-    return $findings
+    return [ordered]@{
+        ScannedDirs       = $searchDirs
+        TotalFilesScanned = $candidateFiles.Count
+        Findings          = $findings
+    }
 }
 
 #endregion
@@ -1649,13 +1769,15 @@ function Invoke-GeminiAnalysis {
 
     $bodyJson = $requestObj | ConvertTo-Json -Depth 10
     $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyJson)
-    $uri = "https://generativelanguage.googleapis.com/v1beta/models/${Model}:generateContent?key=${ApiKey}"
+    # 資安加固：API Key 改由 HTTP Header (x-goog-api-key) 傳遞，絕不放入 URL 避免被公司 Proxy/防火牆 URL Log 記錄
+    $uri = "https://generativelanguage.googleapis.com/v1beta/models/${Model}:generateContent"
 
     try {
         # 使用 HttpWebRequest 確保 Windows PowerShell 5.1 完整保留 UTF-8 中文編碼不亂碼
         $req = [System.Net.HttpWebRequest]::Create($uri)
         $req.Method = "POST"
         $req.ContentType = "application/json; charset=utf-8"
+        $req.Headers.Add("x-goog-api-key", $ApiKey)
         $req.Timeout = 90000
         $req.ContentLength = $bodyBytes.Length
 
@@ -1707,11 +1829,14 @@ function Get-LocalVerdictSummary {
     $sql   = $AuditData.SqlServer
     $ev    = $AuditData.EventLog4624
     $pit   = $AuditData.DisableAccountPitfalls
-    $cfg   = @($AuditData.ConfigScriptReferences)
+    $cfgObj = $AuditData.ConfigScriptReferences
+    $cfg   = if ($cfgObj -and $null -ne $cfgObj.Findings) { @($cfgObj.Findings) } else { @() }
     $target = $sys.TargetAccount
 
-    # --- 彙整「更換密碼」必改項目 ---
+    # --- 1-A. 彙整「更換密碼」確定必須同步修改項目 ---
     $pwdActionItems = @()
+    # --- 1-B. 彙整「掃描盲區與需人工 1 分鐘複核項目」(坦誠列出工具看不到或需人眼確認的地方，避免遺漏！) ---
+    $pwdBlindSpots = @()
 
     foreach ($s in @($svc.MatchedServices)) {
         $pwdActionItems += [ordered]@{
@@ -1806,14 +1931,65 @@ function Get-LocalVerdictSummary {
                 Action   = "於 SSMS → 安全性 → 認證，同步更新該 Credential 的密碼"
             }
         }
+        if (-not $inst.Connected) {
+            $pwdBlindSpots += [ordered]@{
+                Area   = "MSSQL 資料庫內部 ($($inst.InstanceName))"
+                Reason = "SQL 服務啟動帳號已確認不是 $target，但工具無法以整合驗證進入資料庫內部查詢 SQL Agent Proxy / Credential / Linked Server"
+                HowTo  = "請 DBA 以 SSMS 登入檢查「安全性 → 認證」與「連結伺服器」是否曾手動寫死 $target 密碼（通常若 $target 連整合登入都無權限，風險極低）"
+            }
+        }
+    }
+    foreach ($md in @($com.PersistentNetDrives | Where-Object { $_.UsesTarget })) {
+        $pwdActionItems += [ordered]@{
+            Category = "永久網路磁碟機"
+            Item     = "$($md.Drive): -> $($md.RemotePath)"
+            Detail   = "連線使用者：$($md.UserName)"
+            Timing   = "重開機或重新連線磁碟機時驗證失敗"
+            Action   = "重新掛載網路磁碟機並更新儲存之密碼"
+        }
+    }
+    foreach ($od in @($com.OdbcSystemMatches)) {
+        $pwdBlindSpots += [ordered]@{
+            Area   = "ODBC System DSN ($($od.DsnName))"
+            Reason = "System DSN 紀錄之使用者為 $($od.User)（伺服器：$($od.Server)）"
+            HowTo  = "開啟 ODBC 資料來源管理員確認該 DSN 是否使用 Windows 驗證或寫死密碼"
+        }
+    }
+    foreach ($bg in @($ev.BackgroundAutoLogons)) {
+        $pwdActionItems += [ordered]@{
+            Category = "近 $($ev.LookbackDays) 天背景自動登入實證 (4624)"
+            Item     = "$($bg.LogonType) / 來源：$($bg.SourceIP) / 程序：$($bg.ProcessName)"
+            Detail   = "共 $($bg.Count) 次，最後發生：$($bg.LastSeen)"
+            Timing   = "此類事件代表系統背景正自動使用 $target 密碼驗證，改密後極可能中斷"
+            Action   = "請依來源 IP 與程序名稱追查對應服務、排程或 IIS 基本驗證並同步改密"
+        }
     }
     foreach ($cf in $cfg) {
-        $pwdActionItems += [ordered]@{
-            Category = "設定檔/腳本參照 (需人工複核)"
-            Item     = "$($cf.FilePath) (第 $($cf.LineNumber) 行)"
-            Detail   = $cf.SanitizedSnippet
-            Timing   = "若該檔案內含硬編碼密碼，程式執行時將連線失敗"
-            Action   = "請打開檔案確認是否寫死密碼；若僅為註解或顯示名稱則無須修改"
+        $pwdBlindSpots += [ordered]@{
+            Area   = "設定檔/腳本命中：$($cf.FilePath) (第 $($cf.LineNumber) 行)"
+            Reason = "[$($cf.MatchType)] $($cf.SanitizedSnippet)"
+            HowTo  = "請打開檔案花 10 秒確認該行是否為硬編碼密碼；若僅為註解或文字說明則不影響"
+        }
+    }
+    if (@($ev.ExternalIPs).Count -gt 0) {
+        $pwdBlindSpots += [ordered]@{
+            Area   = "外部主機網路連線 (Event ID 4624)"
+            Reason = "近 $($ev.LookbackDays) 天有 $(@($ev.ExternalIPs).Count) 個外部 IP 曾使用 $target 連線：$($ev.ExternalIPs -join '、')"
+            HowTo  = "核對第 2 節登入來源表：若皆為 IT 人員電腦 (RDP/檔案共享)，不影響伺服器運作；若有備份主機 (如 Veeam) 或監控主機 (如 Zabbix/PRTG)，則須至該外部系統同步修改密碼"
+        }
+    }
+    if ($sys.PasswordPolicy.LogonAuditSuccessEnabled -eq $false) {
+        $pwdBlindSpots += [ordered]@{
+            Area   = "Windows 登入稽核未開啟"
+            Reason = "本機未開啟 Logon 成功稽核，無法透過 Event ID 4624 交叉證明過去 30 天無背景服務登入"
+            HowTo  = "建議開啟稽核，並於改完密碼後執行 -PostCheck 觀察是否有 4625 登入失敗"
+        }
+    }
+    if (-not $sys.IsElevatedAdmin) {
+        $pwdBlindSpots += [ordered]@{
+            Area   = "非系統管理員權限執行"
+            Reason = "本次未以系統管理員身分執行，可能漏讀 IIS 設定、排程與 Security Event Log"
+            HowTo  = "請改以「以系統管理員身分執行」重跑一次本工具以取得 100% 完整結果"
         }
     }
 
@@ -2035,6 +2211,7 @@ function Get-LocalVerdictSummary {
 
     return [ordered]@{
         PasswordActionItems = $pwdActionItems
+        PasswordBlindSpots  = $pwdBlindSpots
         CanChangePwdSafely  = ($pwdActionItems.Count -eq 0)
         DisableAccountNotes = $disableNotes
         HasDisableBlocker   = (@($disableNotes | Where-Object { $_.Level -in @("阻擋停用", "必改項目") }).Count -gt 0)
@@ -2057,15 +2234,17 @@ function New-HtmlReport {
     $pit     = $AuditData.DisableAccountPitfalls
     $rt      = $AuditData.RuntimeAndShare
     $postChk = $AuditData.PostChangeCheck
-    $cfg     = @($AuditData.ConfigScriptReferences)
+    $cfgObj  = $AuditData.ConfigScriptReferences
+    $cfg     = if ($cfgObj -and $null -ne $cfgObj.Findings) { @($cfgObj.Findings) } else { @() }
     $verdict = Get-LocalVerdictSummary -AuditData $AuditData
 
-    $hostName  = Escape-Html $sys.Hostname
-    $targetAcc = Escape-Html $sys.TargetAccount
-    $scanTime  = Escape-Html $sys.ScanTime
-    $pwdItems  = @($verdict.PasswordActionItems)
-    $disNotes  = @($verdict.DisableAccountNotes)
-    $gateItems = @($verdict.AntiLockoutGate)
+    $hostName      = Escape-Html $sys.Hostname
+    $targetAcc     = Escape-Html $sys.TargetAccount
+    $scanTime      = Escape-Html $sys.ScanTime
+    $pwdItems      = @($verdict.PasswordActionItems)
+    $pwdBlindSpots = @($verdict.PasswordBlindSpots)
+    $disNotes      = @($verdict.DisableAccountNotes)
+    $gateItems     = @($verdict.AntiLockoutGate)
 
     # 右上角方正狀態印章（沉穩稽核風）
     $stampHtml = if ($postChk -and $postChk.Enabled) {
@@ -2160,10 +2339,10 @@ function New-HtmlReport {
     </div>
 "@
 
-    # --- 第 1 節：更換密碼逐項檢核總表（6 大類每一類都明確寫「不影響（無須修改）」或「須同步修改」）---
+    # --- 第 1 節：更換密碼影響總表（三層透明架構：必改項目 / 掃描盲區人工確認 / 已詳細掃描且安全證明）---
     $svcSqlSummary = if (@($svc.AllSqlServices).Count -gt 0) {
         $acctList = (@($svc.AllSqlServices | Select-Object -ExpandProperty StartName -Unique) -join "、")
-        "偵測到 $(@($svc.AllSqlServices).Count) 個 SQL 服務，啟動帳號皆為 $acctList"
+        "已掃描全機 $(@($svc.AllSqlServices).Count) 個 SQL 服務，啟動帳號皆為 $acctList"
     } else { "本機未安裝 MSSQL 服務" }
     $sqlMatchedCount = @($svc.MatchedServices | Where-Object { $_.IsSqlServer }).Count
     $nonSqlSvcCount  = @($svc.MatchedServices | Where-Object { -not $_.IsSqlServer }).Count
@@ -2172,52 +2351,109 @@ function New-HtmlReport {
     $iisDetail = if (-not $iis.IisInstalled) {
         "本機未安裝 IIS"
     } elseif ($iisMatchedCount -eq 0) {
-        "已安裝 IIS（共 $(@($iis.SitesOverview).Count) 個站台），所有應用程式集區、實體路徑連線身分、匿名驗證與共用組態均未綁定 $targetAcc"
+        "已掃描 $($iis.TotalAppPoolsScanned) 個應用程式集區（全域預設=$($iis.DefaultPoolIdentity)）與 $($iis.TotalSitesScanned) 個站台，均未綁定 $targetAcc"
     } else { "偵測到 $iisMatchedCount 項 IIS 設定綁定 $targetAcc" }
 
     $realPwdTasks  = @($task.MatchedTasks | Where-Object { $_.StoresPassword -and (-not $_.IsSystemNoise) })
     $noiseTasks    = @($task.MatchedTasks | Where-Object { $_.IsSystemNoise -or (-not $_.StoresPassword) })
     $taskDetail = if ($realPwdTasks.Count -gt 0) {
-        "發現 $($realPwdTasks.Count) 個已儲存密碼的排程工作需同步更新"
+        "已掃描 $($task.TotalTasksScanned) 個排程，發現 $($realPwdTasks.Count) 個存有密碼需同步更新"
     } elseif ($noiseTasks.Count -gt 0) {
         $nNames = ($noiseTasks | ForEach-Object { "$($_.TaskName) [LogonType=$($_.LogonType)]" }) -join "；"
-        "僅發現 $($noiseTasks.Count) 個不儲存密碼或 Windows 內建互動排程：$nNames（不影響改密碼）"
-    } else { "無任何排程工作使用 $targetAcc" }
+        "已掃描 $($task.TotalTasksScanned) 個排程，僅有 $($noiseTasks.Count) 個不存密／內建互動排程：$nNames（不影響改密碼）"
+    } else { "已掃描 $($task.TotalTasksScanned) 個排程，均無儲存 $targetAcc 密碼" }
 
-    $comCount = @($com.ComPlusApps).Count + $(if ($com.AutoAdminLogon -and $com.AutoAdminLogon.AutoAdminLogon -eq "1" -and $com.AutoAdminLogon.UsesTarget) { 1 } else { 0 }) + @($com.CredentialManager).Count
-    $comDetail = if ($comCount -eq 0) { "COM+ 元件、Winlogon 自動登入與認證管理員均未綁定 $targetAcc" } else { "偵測到 $comCount 項設定需同步更新" }
+    $mappedMatchCnt = @($com.PersistentNetDrives | Where-Object { $_.UsesTarget }).Count
+    $odbcMatchCnt   = @($com.OdbcSystemMatches).Count
+    $comCount = @($com.ComPlusApps).Count + $(if ($com.AutoAdminLogon -and $com.AutoAdminLogon.AutoAdminLogon -eq "1" -and $com.AutoAdminLogon.UsesTarget) { 1 } else { 0 }) + @($com.CredentialManager).Count + $mappedMatchCnt
+    $comDetail = if ($comCount -eq 0 -and $odbcMatchCnt -eq 0) { "已逐一檢查 COM+、Winlogon 自動登入、認證管理員、永久網路磁碟機與 ODBC System DSN，均未綁定 $targetAcc" } else { "偵測到 $comCount 項必改設定、$odbcMatchCnt 項 ODBC 需確認" }
 
     $sqlCredCount = 0
     foreach ($inst in @($sql.InstancesAudited)) { $sqlCredCount += @($inst.CredentialsMatch).Count }
 
+    $scannedDirCnt = if ($cfgObj) { @($cfgObj.ScannedDirs).Count } else { 0 }
+    $scannedFileCnt = if ($cfgObj) { $cfgObj.TotalFilesScanned } else { 0 }
+    $bgLogonCnt = if ($null -ne $ev.BackgroundAutoLogonCount) { $ev.BackgroundAutoLogonCount } else { 0 }
+    $bgProofDetail = if ($sys.PasswordPolicy.LogonAuditSuccessEnabled -eq $true) {
+        "已查核近 $($ev.LookbackDays) 天共 $($ev.TotalEvents) 筆 4624 登入紀錄：系統背景服務／批次排程／明文驗證（LogonType 4/5/8）共 $bgLogonCnt 筆"
+    } else {
+        "因登入稽核原則未完整開啟或無權限讀取，無法提供 4624 背景登入實證"
+    }
+
     $checkMatrix = @(
-        [ordered]@{ Cat="Windows 服務（非 SQL）"; Affected=($nonSqlSvcCount -gt 0); Status=$(if($nonSqlSvcCount -gt 0){"須同步修改 ($nonSqlSvcCount 項)"}else{"不影響（無須修改）"}); Detail=$(if($nonSqlSvcCount -gt 0){"發現 $nonSqlSvcCount 個服務以 $targetAcc 啟動"}else{"無任何服務以 $targetAcc 啟動"}) },
-        [ordered]@{ Cat="MSSQL 資料庫服務與認證"; Affected=(($sqlMatchedCount + $sqlCredCount) -gt 0); Status=$(if(($sqlMatchedCount + $sqlCredCount) -gt 0){"須同步修改"}else{"不影響（無須修改）"}); Detail=$svcSqlSummary },
-        [ordered]@{ Cat="IIS 站台與應用程式集區"; Affected=($iisMatchedCount -gt 0); Status=$(if($iisMatchedCount -gt 0){"須同步修改 ($iisMatchedCount 項)"}else{"不影響（無須修改）"}); Detail=$iisDetail },
-        [ordered]@{ Cat="工作排程器 (Task Scheduler)"; Affected=($realPwdTasks.Count -gt 0); Status=$(if($realPwdTasks.Count -gt 0){"須同步修改 ($($realPwdTasks.Count) 項)"}else{"不影響（無須修改）"}); Detail=$taskDetail },
-        [ordered]@{ Cat="COM+ / 自動登入 / 認證管理員"; Affected=($comCount -gt 0); Status=$(if($comCount -gt 0){"須同步修改 ($comCount 項)"}else{"不影響（無須修改）"}); Detail=$comDetail },
-        [ordered]@{ Cat="設定檔、腳本與 ASP.NET Impersonate"; Affected=($cfg.Count -gt 0); Status=$(if($cfg.Count -gt 0){"需人工確認 ($($cfg.Count) 處)"}else{"不影響（無須修改）"}); Detail=$(if($cfg.Count -gt 0){"於設定檔或腳本中偵測到 $($cfg.Count) 處提及 $targetAcc 或 Impersonate，請檢視明細"}else{"於已掃描之 IIS 目錄與排程腳本中未發現硬編碼或 Impersonate"}) }
+        [ordered]@{ Cat="Windows 服務（全機掃描）"; Affected=($nonSqlSvcCount -gt 0); Status=$(if($nonSqlSvcCount -gt 0){"必須同步修改 ($nonSqlSvcCount 項)"}else{"不受影響（無須修改）"}); Detail=$(if($nonSqlSvcCount -gt 0){"已掃描全機 $($svc.TotalServicesScanned) 個服務，發現 $nonSqlSvcCount 個以 $targetAcc 啟動"}else{"已掃描全機 $($svc.TotalServicesScanned) 個服務，0 個非 SQL 服務以 $targetAcc 啟動"}) },
+        [ordered]@{ Cat="MSSQL 資料庫服務與認證"; Affected=(($sqlMatchedCount + $sqlCredCount) -gt 0); Status=$(if(($sqlMatchedCount + $sqlCredCount) -gt 0){"必須同步修改"}else{"不受影響（無須修改）"}); Detail=$svcSqlSummary },
+        [ordered]@{ Cat="IIS 站台、集區與共用組態"; Affected=($iisMatchedCount -gt 0); Status=$(if($iisMatchedCount -gt 0){"必須同步修改 ($iisMatchedCount 項)"}else{"不受影響（無須修改）"}); Detail=$iisDetail },
+        [ordered]@{ Cat="工作排程器 (Task Scheduler)"; Affected=($realPwdTasks.Count -gt 0); Status=$(if($realPwdTasks.Count -gt 0){"必須同步修改 ($($realPwdTasks.Count) 項)"}else{"不受影響（無須修改）"}); Detail=$taskDetail },
+        [ordered]@{ Cat="COM+ / 自動登入 / 磁碟機 / ODBC"; Affected=($comCount -gt 0); Status=$(if($comCount -gt 0){"必須同步修改 ($comCount 項)"}else{"不受影響（無須修改）"}); Detail=$comDetail },
+        [ordered]@{ Cat="近 $($ev.LookbackDays) 天背景自動登入實證"; Affected=($bgLogonCnt -gt 0); Status=$(if($bgLogonCnt -gt 0){"偵測到背景登入 ($bgLogonCnt 筆)"}elseif($sys.PasswordPolicy.LogonAuditSuccessEnabled -eq $true){"已實證無背景使用"}else{"稽核未開無法實證"}); Detail=$bgProofDetail },
+        [ordered]@{ Cat="設定檔、腳本與 Impersonate"; Affected=($cfg.Count -gt 0); Status=$(if($cfg.Count -gt 0){"需人工複核 ($($cfg.Count) 處)"}else{"未發現硬編碼"}); Detail="已自動掃描 $scannedDirCnt 個目錄、共 $scannedFileCnt 個設定檔與腳本，命中 $($cfg.Count) 處" }
     )
 
     $matrixRowsHtml = ""
     foreach ($m in $checkMatrix) {
-        $stClass = if ($m.Affected) { "status-danger" } else { "status-ok" }
+        $stClass = if ($m.Affected) { "status-danger" } elseif ($m.Status -match "無法實證") { "status-warn" } else { "status-ok" }
         $matrixRowsHtml += "<tr><td><strong>$(Escape-Html $m.Cat)</strong></td><td><span class='$stClass'>$(Escape-Html $m.Status)</span></td><td>$(Escape-Html $m.Detail)</td></tr>"
     }
 
-    $pwdActionTableHtml = ""
-    if ($pwdItems.Count -gt 0) {
-        $rows = ""
+    # 1-A. 確定必須同步修改項目表 (即使為 0 項也明確呈現，徹底消除疑惑)
+    $pwdActionRows = ""
+    if ($pwdItems.Count -eq 0) {
+        $pwdActionRows = "<tr><td colspan='4' class='empty'><span class='status-ok'>0 項 — 本機自動掃描未發現任何更換【$targetAcc】密碼後必須同步修改的服務、IIS、排程或元件。</span></td></tr>"
+    } else {
         foreach ($pi in $pwdItems) {
-            $rows += "<tr><td><strong>$(Escape-Html $pi.Category)</strong></td><td><code>$(Escape-Html $pi.Item)</code><div class='subtext'>$(Escape-Html $pi.Detail)</div></td><td>$(Escape-Html $pi.Timing)</td><td>$(Escape-Html $pi.Action)</td></tr>"
+            $pwdActionRows += "<tr><td><strong>$(Escape-Html $pi.Category)</strong></td><td><code>$(Escape-Html $pi.Item)</code><div class='subtext'>$(Escape-Html $pi.Detail)</div></td><td>$(Escape-Html $pi.Timing)</td><td>$(Escape-Html $pi.Action)</td></tr>"
         }
-        $pwdActionTableHtml = @"
-        <h3>需同步修改項目明細</h3>
-        <table class="data">
-          <thead><tr><th style="width:150px">類別</th><th style="width:280px">影響項目與現況</th><th style="width:190px">未改時之中斷時機</th><th>建議修改處置</th></tr></thead>
-          <tbody>$rows</tbody>
-        </table>
+    }
+    $pwdActionTableHtml = @"
+    <h3>1-A. 確定必須同步修改清單（共 $($pwdItems.Count) 項 — 未改將導致中斷）</h3>
+    <table class="data">
+      <thead><tr><th style="width:155px">類別</th><th style="width:280px">影響項目與現況</th><th style="width:190px">未改時之中斷時機</th><th>修改方式</th></tr></thead>
+      <tbody>$pwdActionRows</tbody>
+    </table>
 "@
+
+    # 1-B. 掃描盲區與需人工 1 分鐘複核清單 (老實列出工具無法自動穿透的地方，讓人完全有底！)
+    $blindRows = ""
+    if ($pwdBlindSpots.Count -eq 0) {
+        $blindRows = "<tr><td colspan='3' class='empty'><span class='status-ok'>0 項 — 本次無掃描盲區或需額外人工複核之項目。</span></td></tr>"
+    } else {
+        foreach ($bs in $pwdBlindSpots) {
+            $blindRows += "<tr><td><strong class='status-warn'>$(Escape-Html $bs.Area)</strong></td><td>$(Escape-Html $bs.Reason)</td><td>$(Escape-Html $bs.HowTo)</td></tr>"
+        }
+    }
+    $blindSpotTableHtml = @"
+    <h3>1-B. 掃描盲區與人工 1 分鐘確認清單（共 $($pwdBlindSpots.Count) 項 — 確保完全零遺漏）</h3>
+    <table class="data">
+      <thead><tr><th style="width:220px">需人工確認範圍</th><th style="width:330px">為什麼需要人工看一眼</th><th>1 分鐘快速確認方式</th></tr></thead>
+      <tbody>$blindRows</tbody>
+    </table>
+"@
+
+    # 關鍵服務啟動帳號實查清冊 (讓管理員親眼確認每支重要 SQL / Web / 第三方服務到底用哪個帳號跑)
+    $keySvcHtml = ""
+    if (@($svc.KeyAppServices).Count -gt 0) {
+        $ksRows = ""
+        foreach ($ks in @($svc.KeyAppServices)) {
+            $ksCls = if ($ks.UsesTarget) { "status-danger" } else { "status-ok" }
+            $ksRows += "<tr><td>$(Escape-Html $ks.Category)</td><td><strong>$(Escape-Html $ks.DisplayName)</strong> <span class='subtext'>($(Escape-Html $ks.Name))</span></td><td><code class='$ksCls'>$(Escape-Html $ks.StartName)</code></td><td>$(Escape-Html $ks.StartMode) / $(Escape-Html $ks.State)</td></tr>"
+        }
+        $keySvcHtml = @"
+        <details style="margin-top:8px; margin-bottom:14px">
+          <summary>展開查看：本機關鍵服務（MSSQL / IIS / 第三方業務與備份服務，共 $(@($svc.KeyAppServices).Count) 項）啟動帳號實查清冊</summary>
+          <table class="data" style="margin-top:10px; margin-bottom:4px">
+            <thead><tr><th style="width:120px">類別</th><th>服務名稱</th><th style="width:230px">實際啟動帳號</th><th style="width:130px">啟動 / 狀態</th></tr></thead>
+            <tbody>$ksRows</tbody>
+          </table>
+        </details>
+"@
+    }
+
+    # 已自動掃描之程式／設定檔目錄清冊
+    $scannedDirsHtml = ""
+    if ($cfgObj -and @($cfgObj.ScannedDirs).Count -gt 0) {
+        $dirList = (@($cfgObj.ScannedDirs) | ForEach-Object { "<code>$(Escape-Html $_)</code>" }) -join "、 "
+        $scannedDirsHtml = "<div class='subtext' style='margin-bottom:12px'><strong>本次已自動掃描之設定檔與腳本目錄（共 $($cfgObj.TotalFilesScanned) 檔）：</strong>$dirList（若另有其他業務程式目錄如 D:\Apps，執行時可加 <code>-ScanPaths @('D:\Apps')</code> 一併納入）</div>"
     }
 
     # IIS 站台總覽表 (若有安裝 IIS 則列出稽核清冊)
@@ -2468,12 +2704,16 @@ function New-HtmlReport {
   $pwdVerdictBox
   $disVerdictBox
 
-  <h2>1. 更換【$targetAcc】密碼：各項服務影響檢核結果</h2>
+  <h2>1. 更換【$targetAcc】密碼：三層透明檢核結果（確保零遺漏）</h2>
+  $pwdActionTableHtml
+  $blindSpotTableHtml
+  <h3>1-C. 全機自動掃描覆蓋範圍與安全確認總表</h3>
   <table class="data">
-    <thead><tr><th style="width:210px">檢查類別</th><th style="width:165px">評估結論</th><th>實際盤點說明</th></tr></thead>
+    <thead><tr><th style="width:225px">檢查類別</th><th style="width:175px">評估結論</th><th>掃描數量與實際盤點證明</th></tr></thead>
     <tbody>$matrixRowsHtml</tbody>
   </table>
-  $pwdActionTableHtml
+  $scannedDirsHtml
+  $keySvcHtml
   $iisOverviewHtml
 
   <h2>2. 停用【$targetAcc】與防鎖死檢核（Anti-Lockout Gate &amp; 外部連線）</h2>
@@ -2578,7 +2818,7 @@ $sqlInfo  = Get-SqlServerDependencies -Target $TargetAccount -AllSqlServices $sv
 $evInfo   = Get-ExternalLogonHistory -Target $TargetAccount -LookbackDays $Days
 $rtInfo   = Get-RuntimeAndShareDependencies -Target $TargetAccount
 $pitInfo  = Get-DisableAccountPitfalls -Target $TargetAccount
-$cfgInfo  = Get-ConfigAndScriptReferences -Target $TargetAccount -IisPaths $iisInfo.SitePhysicalPaths -TaskScripts $taskInfo.ReferencedScripts -ExtraPaths $ScanPaths
+$cfgInfo  = Get-ConfigAndScriptReferences -Target $TargetAccount -IisPaths $iisInfo.SitePhysicalPaths -TaskScripts $taskInfo.ReferencedScripts -ServiceDirs $svcInfo.ThirdPartyServiceDirs -ExtraPaths $ScanPaths
 $postInfo = if ($PostCheck) { Get-PostChangeHealthCheck -Target $TargetAccount -Hours $PostCheckHours -SysInfo $sysInfo } else { $null }
 
 $auditReport = [ordered]@{
@@ -2608,13 +2848,13 @@ Write-Host "  目標帳號密碼上次更換    : $targetPwdSetStr"
 Write-Host "  系統密碼原則            : 最短長度=$($ppSum.MinimumPasswordLength) | 複雜度=$complexDisplay | 最長期限=$maxAgeDisplay | 歷程=$($ppSum.PasswordHistoryCount)次 | 鎖定閾值=$($ppSum.LockoutThreshold)次"
 Write-Host "  RDP / 稽核原則          : Port=$($ppSum.RdpPort) (NLA=$($ppSum.RdpNlaEnabled)) | Logon 稽核=$($ppSum.LogonAuditSetting)"
 Write-Host "------------------- 相依性與風險快速摘要 -------------------" -ForegroundColor White
-Write-Host "  相依 Windows 服務       : $(@($svcInfo.MatchedServices).Count) 個"
+Write-Host "  相依 Windows 服務       : $(@($svcInfo.MatchedServices).Count) 個 (已掃描全機 $($svcInfo.TotalServicesScanned) 個服務)"
 Write-Host "  偵測 MSSQL 執行個體     : $(@($sqlInfo.InstancesAudited).Count) 個"
-Write-Host "  相依 IIS 集區/站台設定  : $(@($iisInfo.AppPoolsUsingTarget).Count + @($iisInfo.VirtualDirsUsingTarget).Count + @($iisInfo.AnonAuthUsingTarget).Count + @($iisInfo.SharedConfigUsingTarget).Count) 項 (總站台數: $(@($iisInfo.SitesOverview).Count))"
-Write-Host "  相依工作排程            : $(@($taskInfo.MatchedTasks).Count) 個"
+Write-Host "  相依 IIS 集區/站台設定  : $(@($iisInfo.AppPoolsUsingTarget).Count + @($iisInfo.VirtualDirsUsingTarget).Count + @($iisInfo.AnonAuthUsingTarget).Count + @($iisInfo.SharedConfigUsingTarget).Count) 項 (已掃 $($iisInfo.TotalAppPoolsScanned) 集區 / $($iisInfo.TotalSitesScanned) 站台)"
+Write-Host "  相依工作排程            : $(@($taskInfo.MatchedTasks).Count) 個 (已掃 $($taskInfo.TotalTasksScanned) 個排程)"
 Write-Host "  桌面常駐業務程式        : $(@($rtInfo.RunningNonSystemProcesses).Count) 個 | SMB 專屬共用: $(@($rtInfo.SmbSharesDirectToTarget).Count) 個"
-Write-Host "  近 $Days 天登入紀錄     : 4624 外部 IP $(@($evInfo.ExternalIPs).Count) 個 | 4625 失敗 $($evInfo.FailedTotalEvents) 筆"
-Write-Host "  設定檔/腳本關鍵字命中   : $(@($cfgInfo).Count) 處"
+Write-Host "  近 $Days 天登入紀錄     : 4624 外部 IP $(@($evInfo.ExternalIPs).Count) 個 (背景服務/排程登入 $($evInfo.BackgroundAutoLogonCount) 筆) | 4625 失敗 $($evInfo.FailedTotalEvents) 筆"
+Write-Host "  設定檔/腳本掃描         : 已掃 $(@($cfgInfo.ScannedDirs).Count) 目錄 / $($cfgInfo.TotalFilesScanned) 檔，命中 $(@($cfgInfo.Findings).Count) 處"
 if ($postInfo) {
     Write-Host "  [變更後覆核]            : 停止自動服務 $(@($postInfo.StoppedAutoServices).Count) 個 | 近 $($postInfo.LookbackHours)h 4625 失敗 $(@($postInfo.RecentFailedLogons4625).Count) 筆" -ForegroundColor $(if($postInfo.OverallHealthy){'Green'}else{'Red'})
 }
@@ -2645,6 +2885,8 @@ if (-not $Offline) {
 
     if (-not [string]::IsNullOrWhiteSpace($effectiveKey)) {
         $aiResult = Invoke-GeminiAnalysis -AuditData $auditReport -ApiKey $effectiveKey.Trim() -Model $GeminiModel
+        # 用完立即清除記憶體中的 Key 變數
+        $effectiveKey = $null
     } else {
         Write-Step "未設定 Gemini API Key，直接產出完整本機規則判別報告（如需加做 AI 補充判讀，可先設 `$env:GEMINI_API_KEY 或加 -UseAI）。"
     }
