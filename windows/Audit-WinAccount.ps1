@@ -1253,7 +1253,7 @@ function Get-ExternalLogonHistory {
         }
 
         $summary.ExternalIPs = @($extIpSet.Keys | Sort-Object)
-        $summary.GroupedLogons = @($buckets.Values | Sort-Object -Property Count -Descending | Select-Object -First 40)
+        $summary.GroupedLogons = @($buckets.Values | Sort-Object -Property { $_['Count'] } -Descending | Select-Object -First 40)
         $summary.BackgroundAutoLogons = @($buckets.Values | Where-Object { $_.LogonTypeCode -in @("4", "5", "8") })
     } catch {
         if ($_.Exception.Message -match "No events were found|找不到任何事件") {
@@ -1303,7 +1303,7 @@ function Get-ExternalLogonHistory {
         }
 
         $summary.FailedExternalIPs = @($fIpSet.Keys | Sort-Object)
-        $summary.GroupedFailedLogons = @($fBuckets.Values | Sort-Object -Property Count -Descending | Select-Object -First 30)
+        $summary.GroupedFailedLogons = @($fBuckets.Values | Sort-Object -Property { $_['Count'] } -Descending | Select-Object -First 30)
     } catch {
         if ($_.Exception.Message -match "No events were found|找不到任何事件") {
             $summary.FailedNote = "過去 $LookbackDays 天內無此帳號的 Event ID 4625 登入失敗紀錄"
@@ -2077,7 +2077,7 @@ function Get-LocalVerdictSummary {
     $rt = $AuditData.RuntimeAndShare
     if ($rt) {
         if (@($rt.RunningNonSystemProcesses).Count -gt 0) {
-            $pNames = (@($rt.RunningNonSystemProcesses | Select-Object -ExpandProperty Name -Unique) -join "、")
+            $pNames = (@($rt.RunningNonSystemProcesses | ForEach-Object { $_['Name'] } | Select-Object -Unique) -join "、")
             $disableNotes += [ordered]@{
                 Level    = "必改項目"
                 Category = "桌面常駐程式"
@@ -2086,7 +2086,7 @@ function Get-LocalVerdictSummary {
             }
         }
         if (@($rt.StartupItems).Count -gt 0) {
-            $stNames = (@($rt.StartupItems | Select-Object -ExpandProperty Name -Unique) -join "、")
+            $stNames = (@($rt.StartupItems | ForEach-Object { $_['Name'] } | Select-Object -Unique) -join "、")
             $disableNotes += [ordered]@{
                 Level    = "留意移轉"
                 Category = "開機自動啟動"
@@ -2095,7 +2095,7 @@ function Get-LocalVerdictSummary {
             }
         }
         if (@($rt.SmbSharesDirectToTarget).Count -gt 0) {
-            $shNames = (@($rt.SmbSharesDirectToTarget | Select-Object -ExpandProperty ShareName -Unique) -join "、")
+            $shNames = (@($rt.SmbSharesDirectToTarget | ForEach-Object { $_['ShareName'] } | Select-Object -Unique) -join "、")
             $disableNotes += [ordered]@{
                 Level    = "必改項目"
                 Category = "SMB 共用權限"
@@ -2341,7 +2341,7 @@ function New-HtmlReport {
 
     # --- 第 1 節：更換密碼影響總表（三層透明架構：必改項目 / 掃描盲區人工確認 / 已詳細掃描且安全證明）---
     $svcSqlSummary = if (@($svc.AllSqlServices).Count -gt 0) {
-        $acctList = (@($svc.AllSqlServices | Select-Object -ExpandProperty StartName -Unique) -join "、")
+        $acctList = (@($svc.AllSqlServices | ForEach-Object { $_['StartName'] } | Select-Object -Unique) -join "、")
         "已掃描全機 $(@($svc.AllSqlServices).Count) 個 SQL 服務，啟動帳號皆為 $acctList"
     } else { "本機未安裝 MSSQL 服務" }
     $sqlMatchedCount = @($svc.MatchedServices | Where-Object { $_.IsSqlServer }).Count
