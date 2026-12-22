@@ -2670,9 +2670,13 @@ function New-HtmlReport {
   table.signoff td.sk { background:#f6f8fa; font-weight:600; width:16%; white-space:nowrap; }
   details { border:1px solid #d0d7de; padding:10px 14px; margin-top:22px; background:#fafbfc; }
   summary { cursor:pointer; font-weight:600; color:#374151; font-size:13px; }
-  pre { background:#111827; color:#e5e7eb; padding:14px; overflow-x:auto; font-size:12px; max-height:460px; margin-top:10px; }
+  .json-toolbar { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-top:10px; flex-wrap:wrap; }
+  .btn-copy { background:#1f2937; color:#ffffff; border:1px solid #1f2937; padding:5px 12px; font-size:12.5px; font-weight:600; cursor:pointer; font-family:inherit; }
+  .btn-copy:hover { background:#374151; }
+  .btn-copy.copied { background:#166534; border-color:#166534; }
+  pre { background:#111827; color:#e5e7eb; padding:14px; overflow-x:auto; font-size:12px; max-height:460px; margin-top:8px; }
   .footer { margin-top:24px; padding-top:10px; border-top:1px solid #e5e7eb; font-size:12px; color:#6b7280; display:flex; justify-content:space-between; }
-  @media print { body { background:#fff; padding:0; } .sheet { border:none; padding:0; max-width:none; } details { display:none; } }
+  @media print { body { background:#fff; padding:0; } .sheet { border:none; padding:0; max-width:none; } details, .no-print { display:none; } }
 </style>
 </head>
 <body>
@@ -2781,7 +2785,11 @@ function New-HtmlReport {
 
   <details>
     <summary>展開原始唯讀盤點 JSON 佐證資料（已自動脫敏，供稽核留存）</summary>
-    <pre>$rawPrettyJson</pre>
+    <div class="json-toolbar no-print">
+      <span class="subtext">點擊右側按鈕即可一鍵複製完整脫敏 JSON 文字（所有疑似密碼皆已替換為 [REDACTED]）。</span>
+      <button type="button" id="btnCopyJson" class="btn-copy" onclick="copyAuditJson()">一鍵複製完整 JSON</button>
+    </div>
+    <pre id="rawAuditJson">$rawPrettyJson</pre>
   </details>
 
   <div class="footer">
@@ -2789,6 +2797,46 @@ function New-HtmlReport {
     <span>產出主機：$hostName ｜ 執行者：$(Escape-Html $sys.ExecutedBy)</span>
   </div>
 </div>
+<script>
+function copyAuditJson() {
+  var el = document.getElementById('rawAuditJson');
+  var btn = document.getElementById('btnCopyJson');
+  if (!el) return;
+  var text = el.textContent || el.innerText || '';
+  var done = function(ok) {
+    if (!btn) return;
+    if (ok) {
+      btn.textContent = '已複製到剪貼簿 ✓';
+      btn.className = 'btn-copy copied';
+      setTimeout(function() {
+        btn.textContent = '一鍵複製完整 JSON';
+        btn.className = 'btn-copy';
+      }, 2200);
+    } else {
+      alert('無法自動複製，請手動全選上方文字按 Ctrl+C 複製。');
+    }
+  };
+  var fallbackCopy = function() {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      done(ok);
+    } catch (e) { done(false); }
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(function() { done(true); }, fallbackCopy);
+  } else {
+    fallbackCopy();
+  }
+}
+</script>
 </body>
 </html>
 "@
