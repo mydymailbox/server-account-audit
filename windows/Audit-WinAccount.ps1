@@ -183,6 +183,134 @@ function Resolve-SidList {
     return $resolved
 }
 
+function Test-IsBuiltInSystemAccount {
+    param([string]$Account)
+    if ([string]::IsNullOrWhiteSpace($Account)) { return $true }
+    $a = $Account.Trim()
+    # 排除所有 Windows 內建系統與虛擬帳戶 (無須手動維護密碼)
+    if ($a -match '(?i)^(LocalSystem|LocalService|NetworkService|SYSTEM|NT AUTHORITY\\.+|NT SERVICE\\.+|BUILTIN\\.+|ApplicationPoolIdentity|IUSR|IWAM_.+|S-1-5-(18|19|20)|Everyone|Users|Authenticated Users|INTERACTIVE|SERVICE|LOCAL SERVICE|NETWORK SERVICE|Interactive User)$') {
+        return $true
+    }
+    return $false
+}
+
+function Get-OtherCustomAccountDependencies {
+    param(
+        [string]$Target,
+        [hashtable]$IisInfo
+    )
+    Write-Step "盤點全機「其他自訂帳號」(非系統虛擬帳戶，如 .\104) 綁定之服務、IIS、排程與 COM+..."
+    $items = @()
+
+    # 1. Windows Services (含 MSSQL)
+    try {
+        $svcs = Get-CimInstance Win32_Service -ErrorAction Stop
+        foreach ($s in $svcs) {
+            $sn = "$($s.StartName)".Trim()
+            if ((Test-IsBuiltInSystemAccount $sn) -or (Test-AccountMatch -Candidate $sn -Target $Target)) { continue }
+            $isSql = ($s.Name -match '(?i)^(MSSQL|SQLSERVERAGENT|SQLBrowser|SQLWriter|ReportServer|MSOLAP|MsDtsServer|SSIS)')
+            $items += [ordered]@{
+                Account  = $sn
+                Category = if ($isSql) { "MSSQL 資料庫服務" } else { "Windows 服務" }
+                ItemName = "$($s.DisplayName) ($($s.Name))"
+                Status   = "$($s.StartMode) / $($s.State)"
+                Note     = if ($isSql) { "日後更換 [$sn] 密碼時，請務必透過「SQL Server 組態管理員」同步更新，否則開機後 SQL 將無法啟動！" } else { "日後更換 [$sn] 密碼時，請同步於 services.msc 更新該服務登入密碼。" }
+            }
+        }
+    } catch {}
+
+    # 2. IIS 自訂帳號應用程式集區 / 實體路徑 / 匿名驗證
+    if ($IisInfo -and $IisInfo.IisInstalled) {
+        foreach ($p in @($IisInfo.AllCustomAppPools)) {
+            $u = "$($p['UserName'])".Trim()
+            if ((Test-IsBuiltInSystemAccount $u) -or (Test-AccountMatch -Candidate $u -Target $Target)) { continue }
+            $items += [ordered]@{
+                Account  = $u
+                Category = "IIS 應用程式集區"
+                ItemName = $p['PoolName']
+                Status   = "IdentityType=$($p['IdentityType'])"
+                Note     = "日後更換 [$u] 密碼時，請同步於 IIS 應用程式集區更新身分識別密碼。"
+            }
+        }
+        $appHostPath = "$env:windir\System32\inetsrv\config\applicationHost.config"
+        if (Test-Path $appHostPath) {
+            try {
+                [xml]$xml = Get-Content -Path $appHostPath -Raw -Encoding UTF8 -ErrorAction Stop
+                foreach ($vd in $xml.SelectNodes("//virtualDirectory[@userName]")) {
+                    $u = "$($vd.userName)".Trim()
+                    if ((Test-IsBuiltInSystemAccount $u) -or (Test-AccountMatch -Candidate $u -Target $Target)) { continue }
+                    $siteNode = $vd.SelectSingleNode("ancestor::site")
+                    $sName = if ($siteNode) { $siteNode.name } else { "IIS Site" }
+                    $items += [ordered]@{
+                        Account  = $u
+                        Category = "IIS 站台連線身分"
+                        ItemName = "$sName ($($vd.path))"
+                        Status   = "實體路徑：$($vd.physicalPath)"
+                        Note     = "日後更換 [$u] 密碼時，請同步更新站台 Connect As 連線身分密碼。"
+                    }
+                }
+                foreach ($an in $xml.SelectNodes("//anonymousAuthentication[@userName]")) {
+                    $u = "$($an.userName)".Trim()
+                    if ((Test-IsBuiltInSystemAccount $u) -or (Test-AccountMatch -Candidate $u -Target $Target)) { continue }
+                    $locNode = $an.SelectSingleNode("ancestor::location")
+                    $loc = if ($locNode) { $locNode.path } else { "(Global / Root)" }
+                    $items += [ordered]@{
+                        Account  = $u
+                        Category = "IIS 匿名驗證"
+                        ItemName = $loc
+                        Status   = "Enabled=$($an.enabled)"
+                        Note     = "日後更換 [$u] 密碼時，請同步更新 IIS 匿名驗證密碼。"
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    # 3. 工作排程器 (非 \Microsoft\*，使用其他自訂帳號)
+    try {
+        if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+            $tasks = Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike "\Microsoft\*" }
+            foreach ($t in $tasks) {
+                $u = "$($t.Principal.UserId)".Trim()
+                if ((Test-IsBuiltInSystemAccount $u) -or (Test-AccountMatch -Candidate $u -Target $Target)) { continue }
+                if ($t.TaskName -match '^(User_Feed_Synchronization-|Optimize Start Menu Cache Files-)') { continue }
+                $lt = "$($t.Principal.LogonType)"
+                $items += [ordered]@{
+                    Account  = $u
+                    Category = "工作排程器"
+                    ItemName = "$($t.TaskPath)$($t.TaskName)"
+                    Status   = "$($t.State) / LogonType=$lt"
+                    Note     = if ($lt -eq "Password") { "已儲存密碼！日後更換 [$u] 密碼時，必須於工作排程器同步更新密碼。" } else { "目前 LogonType=$lt，停用或更名 [$u] 時請同步更換排程執行身分。" }
+                }
+            }
+        }
+    } catch {}
+
+    # 4. COM+ 應用程式
+    try {
+        $catalog = New-Object -ComObject COMAdmin.COMAdminCatalog -ErrorAction Stop
+        $apps = $catalog.GetCollection("Applications")
+        $apps.Populate()
+        foreach ($app in $apps) {
+            $u = "$($app.Value('Identity'))".Trim()
+            if ((Test-IsBuiltInSystemAccount $u) -or (Test-AccountMatch -Candidate $u -Target $Target)) { continue }
+            $items += [ordered]@{
+                Account  = $u
+                Category = "COM+ 元件"
+                ItemName = $app.Name
+                Status   = "COM+ Identity"
+                Note     = "日後更換 [$u] 密碼時，請於元件服務 (dcomcnfg) 同步更新密碼。"
+            }
+        }
+    } catch {}
+
+    $uniqueAccounts = @($items | ForEach-Object { $_['Account'] } | Select-Object -Unique)
+    return [ordered]@{
+        UniqueCustomAccounts = $uniqueAccounts
+        Dependencies         = $items
+    }
+}
+
 #endregion
 
 #region 1. 系統、管理者盤點、密碼上次更換時間、密碼與防鎖死原則
@@ -2456,7 +2584,6 @@ function New-HtmlReport {
         $scannedDirsHtml = "<div class='subtext' style='margin-bottom:12px'><strong>本次已自動掃描之設定檔與腳本目錄（共 $($cfgObj.TotalFilesScanned) 檔）：</strong>$dirList（若另有其他業務程式目錄如 D:\Apps，執行時可加 <code>-ScanPaths @('D:\Apps')</code> 一併納入）</div>"
     }
 
-    # IIS 站台總覽表 (若有安裝 IIS 則列出稽核清冊)
     $iisOverviewHtml = ""
     if ($iis.IisInstalled -and @($iis.SitesOverview).Count -gt 0) {
         $sRows = ""
@@ -2471,6 +2598,26 @@ function New-HtmlReport {
         </table>
 "@
     }
+
+    # 1-D. 全機其他自訂帳號相依提醒 (非系統虛擬帳戶，如 .\104 啟動 SQL)
+    $otherCust = $AuditData.OtherCustomAccounts
+    $otherCustDeps = if ($otherCust -and $null -ne $otherCust.Dependencies) { @($otherCust.Dependencies) } else { @() }
+    $otherCustRows = ""
+    if ($otherCustDeps.Count -eq 0) {
+        $otherCustRows = "<tr><td colspan='5' class='empty'><span class='status-ok'>0 項 — 全機無其他本機／網域自訂帳號綁定服務、IIS 集區、排程或 COM+（其餘服務皆使用 Windows 內建系統／虛擬帳戶）。</span></td></tr>"
+    } else {
+        foreach ($oc in $otherCustDeps) {
+            $otherCustRows += "<tr><td><strong class='status-warn'><code>$(Escape-Html $oc['Account'])</code></strong></td><td><strong>$(Escape-Html $oc['Category'])</strong></td><td>$(Escape-Html $oc['ItemName'])</td><td>$(Escape-Html $oc['Status'])</td><td>$(Escape-Html $oc['Note'])</td></tr>"
+        }
+    }
+    $otherCustomHtml = @"
+    <h3>1-D. 全機其他自訂帳號相依提醒（非系統虛擬帳戶，共 $($otherCustDeps.Count) 項）</h3>
+    <div class="subtext" style="margin-bottom:6px">以下項目<strong>不是</strong>使用本次目標帳號【$targetAcc】（故更改 $targetAcc 密碼<strong>不會</strong>影響它們），但使用了其他自訂帳號。日後若要變更這些帳號密碼或將其停用，請務必同步更新下列服務：</div>
+    <table class="data">
+      <thead><tr><th style="width:150px">綁定之自訂帳號</th><th style="width:130px">類別</th><th style="width:230px">影響項目名稱</th><th style="width:135px">目前狀態</th><th>日後改密注意事項</th></tr></thead>
+      <tbody>$otherCustRows</tbody>
+    </table>
+"@
 
     # --- 第 2 節：絕對防鎖死安全通行檢核表 + 停用檢核明細 + 桌面常駐/工作階段 + 4624/4625 ---
     $gateRowsHtml = ""
@@ -2719,6 +2866,7 @@ function New-HtmlReport {
   $scannedDirsHtml
   $keySvcHtml
   $iisOverviewHtml
+  $otherCustomHtml
 
   <h2>2. 停用【$targetAcc】與防鎖死檢核（Anti-Lockout Gate &amp; 外部連線）</h2>
   <h3>停用前安全通行證（全數「通過」或人工排除警告後方可停用帳號）</h3>
@@ -2867,6 +3015,7 @@ $evInfo   = Get-ExternalLogonHistory -Target $TargetAccount -LookbackDays $Days
 $rtInfo   = Get-RuntimeAndShareDependencies -Target $TargetAccount
 $pitInfo  = Get-DisableAccountPitfalls -Target $TargetAccount
 $cfgInfo  = Get-ConfigAndScriptReferences -Target $TargetAccount -IisPaths $iisInfo.SitePhysicalPaths -TaskScripts $taskInfo.ReferencedScripts -ServiceDirs $svcInfo.ThirdPartyServiceDirs -ExtraPaths $ScanPaths
+$otherCustInfo = Get-OtherCustomAccountDependencies -Target $TargetAccount -IisInfo $iisInfo
 $postInfo = if ($PostCheck) { Get-PostChangeHealthCheck -Target $TargetAccount -Hours $PostCheckHours -SysInfo $sysInfo } else { $null }
 
 $auditReport = [ordered]@{
@@ -2880,6 +3029,7 @@ $auditReport = [ordered]@{
     RuntimeAndShare        = $rtInfo
     DisableAccountPitfalls = $pitInfo
     ConfigScriptReferences = $cfgInfo
+    OtherCustomAccounts    = $otherCustInfo
     PostChangeCheck        = $postInfo
 }
 
@@ -2903,6 +3053,7 @@ Write-Host "  相依工作排程            : $(@($taskInfo.MatchedTasks).Count)
 Write-Host "  桌面常駐業務程式        : $(@($rtInfo.RunningNonSystemProcesses).Count) 個 | SMB 專屬共用: $(@($rtInfo.SmbSharesDirectToTarget).Count) 個"
 Write-Host "  近 $Days 天登入紀錄     : 4624 外部 IP $(@($evInfo.ExternalIPs).Count) 個 (背景服務/排程登入 $($evInfo.BackgroundAutoLogonCount) 筆) | 4625 失敗 $($evInfo.FailedTotalEvents) 筆"
 Write-Host "  設定檔/腳本掃描         : 已掃 $(@($cfgInfo.ScannedDirs).Count) 目錄 / $($cfgInfo.TotalFilesScanned) 檔，命中 $(@($cfgInfo.Findings).Count) 處"
+Write-Host "  其他自訂帳號綁定服務    : $(@($otherCustInfo.Dependencies).Count) 項$(if(@($otherCustInfo.UniqueCustomAccounts).Count -gt 0){' (帳號: ' + ($otherCustInfo.UniqueCustomAccounts -join ', ') + ')'})"
 if ($postInfo) {
     Write-Host "  [變更後覆核]            : 停止自動服務 $(@($postInfo.StoppedAutoServices).Count) 個 | 近 $($postInfo.LookbackHours)h 4625 失敗 $(@($postInfo.RecentFailedLogons4625).Count) 筆" -ForegroundColor $(if($postInfo.OverallHealthy){'Green'}else{'Red'})
 }
